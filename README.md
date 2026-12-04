@@ -115,26 +115,60 @@ curl -X POST https://api.theafricanplaces.com/api/places \
 
 Or use `X-API-Key: YOUR_API_KEY` instead of the bearer header.
 
-## Upstash Redis caching
+## Multi-layer caching (L1 + L2)
 
-Caching is an optimization, never a dependency. Configure both variables to enable it:
+Public read endpoints use a two-tier cache:
+
+- **L1 — process memory:** bounded LRU cache for hot responses. It avoids a network round trip to Redis for repeated requests handled by the same Node.js instance.
+- **L2 — Upstash Redis:** shared cache across application instances, using versioned keys so successful place writes invalidate prior generations.
+- **MongoDB — origin:** remains the source of truth and is queried on cache misses or cache failures.
+
+Configure both variables to enable the shared L2 cache:
 
 ```env
 UPSTASH_REDIS_REST_URL=https://your-database.upstash.io
 UPSTASH_REDIS_REST_TOKEN=your-token
 ```
 
-| Public GET endpoint | TTL |
-| --- | ---: |
-| `/api/places` | 10 minutes |
-| `/api/places/search` | 5 minutes |
-| `/api/places/autocomplete` | 5 minutes |
-| `/api/places/nearby` | 3 minutes |
-| `/api/places/:id` | 15 minutes |
+Both values are optional. Without them, the API continues to use MongoDB and can still serve bounded process-local cached responses already populated while Redis was available.
 
-The cache bypasses requests with authentication headers. Successful create and bulk-import operations advance the cache namespace so stale place results are not reused.
+### Default route TTLs
 
-Redis operations have a short timeout. Missing credentials, timeouts, connection errors, malformed cache entries and read/write failures fall back to MongoDB. Cache status is exposed through `X-Cache: HIT`, `MISS` or `BYPASS`. Redis failure must not make an otherwise valid API request fail.
+| Public GET endpoint | Redis TTL | L1 fresh window |
+| --- | ---: | ---: |
+| `/api/places` | 10 minutes | Up to 20 seconds |
+| `/api/places/search` | 5 minutes | Up to 20 seconds |
+| `/api/places/autocomplete` | 5 minutes | Up to 20 seconds |
+| `/api/places/nearby` | 3 minutes | Up to 20 seconds |
+| `/api/places/:id` | 15 minutes | Up to 20 seconds |
+
+L1 is bounded by default to 2,000 entries and 32 MiB. Individual cached responses are capped at 512 KiB. Least-recently-used entries are evicted when the memory budget is reached. These defaults can be tuned with:
+
+| Environment variable | Default | Purpose |
+| --- | ---: | --- |
+| `CACHE_REDIS_TIMEOUT_MS` | `250` | Redis operation timeout |
+| `CACHE_L1_TTL_MS` | `20000` | Maximum local fresh lifetime |
+| `CACHE_L1_STALE_IF_ERROR_MS` | `120000` | Additional stale window during cache outages |
+| `CACHE_L1_MAX_ENTRIES` | `2000` | Maximum local entries |
+| `CACHE_L1_MAX_BYTES` | `33554432` | Maximum local cache memory budget |
+| `CACHE_MAX_ENTRY_BYTES` | `524288` | Maximum serialized response size |
+| `CACHE_VERSION_CACHE_MS` | `1500` | Local cache of the shared invalidation generation |
+
+### Cache safety and failure behavior
+
+- Only public GET requests are cached. Requests with `Authorization`, `X-API-Key` or `Cookie` headers bypass both tiers.
+- Query parameters are sorted before hashing, so equivalent query strings share a cache key.
+- Cache keys include a versioned namespace. Successful creates and bulk writes advance the shared generation and clear the current process's L1 cache.
+- A short local generation cache reduces Redis calls on hot traffic. Other instances may observe a write invalidation after this small generation-cache window.
+- Responses with non-2xx status, `Set-Cookie`, or `Cache-Control: private/no-store` are not stored.
+- Malformed Redis entries are ignored. Redis initialization, version lookup, reads, writes and invalidation are bounded and fail open.
+- During Redis outages, fresh or recently stale L1 entries can be served; otherwise the request falls through to MongoDB.
+- Redis writes are detached from the HTTP response path. Cache write failures never delay a successful origin response.
+- `X-Cache` reports `HIT`, `MISS`, `BYPASS` or `STALE`; `X-Cache-Tier` identifies memory, Redis or origin where applicable.
+
+This is a best-effort cache, not a replacement for MongoDB or a durable source of truth. The process-local L1 cache is not shared between replicas and is cleared on process restart. Use the Redis tier for cross-instance reuse. Cache invalidation is generation-based rather than scanning/deleting keys, so old generations expire naturally through their TTLs.
+
+For high traffic, tune TTLs and memory budgets using real request distributions and instance memory limits. Do not increase L1 limits blindly on small containers. Monitor Redis usage and provider quotas; the local L1 tier is specifically intended to reduce repeated Redis reads for hot keys.
 
 ## MongoDB indexes
 
