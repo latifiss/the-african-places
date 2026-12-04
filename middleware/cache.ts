@@ -210,10 +210,15 @@ async function getCacheVersion(redis: Redis): Promise<number> {
   return version;
 }
 
-function sendCached(\n  res: Response,\n  payload: string,\n  source: 'memory' | 'redis',\n  cacheStatus: 'HIT' | 'STALE' = 'HIT',\n): boolean {
+function sendCached(
+  res: Response,
+  payload: string,
+  source: 'memory' | 'redis',
+  cacheStatus: 'HIT' | 'STALE' = 'HIT',
+): boolean {
   const entry = parsePayload(payload);
   if (!entry) return false;
-  res.setHeader('X-Cache', 'HIT');
+  res.setHeader('X-Cache', cacheStatus);
   res.setHeader('X-Cache-Tier', source);
   res.status(entry.status).json(entry.body);
   return true;
@@ -250,14 +255,31 @@ export function cacheResponse(ttlSeconds = 300) {
     const redis = getRedis();
 
     if (!redis) {
-      const stale = getL1(base, null, true);
-      if (stale && sendCached(res, stale.payload, 'memory')) {
-        stats.staleIfError += 1;
-        res.setHeader('X-Cache', 'STALE');
+      const memory = getL1(base, null, true);
+      if (memory && sendCached(res, memory.payload, 'memory', memory.stale ? 'STALE' : 'HIT')) {
+        if (memory.stale) stats.staleIfError += 1;
+        else stats.l1Hits += 1;
         return;
       }
-      stats.bypasses += 1;
-      res.setHeader('X-Cache', 'BYPASS');
+
+      stats.misses += 1;
+      res.setHeader('X-Cache', 'MISS');
+      res.setHeader('X-Cache-Tier', 'origin');
+      const originalJson = res.json.bind(res);
+      res.json = ((body: unknown) => {
+        if (canCacheResponse(res)) {
+          try {
+            const payload = JSON.stringify({ status: res.statusCode, body });
+            if (payload && Buffer.byteLength(payload, 'utf8') <= MAX_ENTRY_BYTES) {
+              setL1(base, payload, 0, safeTtl);
+              stats.writes += 1;
+            }
+          } catch (error) {
+            logCacheFailure('Local cache serialization failed', error);
+          }
+        }
+        return originalJson(body);
+      }) as Response['json'];
       next();
       return;
     }
@@ -268,9 +290,9 @@ export function cacheResponse(ttlSeconds = 300) {
     } catch (error) {
       logCacheFailure('Redis namespace lookup failed or timed out', error);
       const stale = getL1(base, null, true);
-      if (stale && sendCached(res, stale.payload, 'memory')) {
-        stats.staleIfError += 1;
-        res.setHeader('X-Cache', 'STALE');
+      if (stale && sendCached(res, stale.payload, 'memory', stale.stale ? 'STALE' : 'HIT')) {
+        if (stale.stale) stats.staleIfError += 1;
+        else stats.l1Hits += 1;
         return;
       }
       stats.bypasses += 1;
@@ -302,9 +324,9 @@ export function cacheResponse(ttlSeconds = 300) {
     } catch (error) {
       logCacheFailure('Redis read failed or timed out', error);
       const stale = getL1(keys.base, version, true);
-      if (stale && sendCached(res, stale.payload, 'memory')) {
-        stats.staleIfError += 1;
-        res.setHeader('X-Cache', 'STALE');
+      if (stale && sendCached(res, stale.payload, 'memory', stale.stale ? 'STALE' : 'HIT')) {
+        if (stale.stale) stats.staleIfError += 1;
+        else stats.l1Hits += 1;
         return;
       }
     }
