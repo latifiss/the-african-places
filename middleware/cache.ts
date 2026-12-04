@@ -210,7 +210,7 @@ async function getCacheVersion(redis: Redis): Promise<number> {
   return version;
 }
 
-function sendCached(res: Response, payload: string, source: 'memory' | 'redis'): boolean {
+function sendCached(\n  res: Response,\n  payload: string,\n  source: 'memory' | 'redis',\n  cacheStatus: 'HIT' | 'STALE' = 'HIT',\n): boolean {
   const entry = parsePayload(payload);
   if (!entry) return false;
   res.setHeader('X-Cache', 'HIT');
